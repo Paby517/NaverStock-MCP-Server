@@ -1237,8 +1237,8 @@ def _chart_number(value):
 def _history_bars(code, days, include_today=True):
     if not re.fullmatch(r"[0-9A-Z]{6}", code.upper()):
         raise ValueError("종목코드는 영문/숫자 6자리여야 합니다.")
-    if not 1 <= days <= 500:
-        raise ValueError("days는 1~500 거래일이어야 합니다.")
+    if not 1 <= days <= 800:
+        raise ValueError("days는 1~800 거래일이어야 합니다.")
     now = datetime.now(KST)
     end = now if include_today else now - timedelta(days=1)
     start = end - timedelta(days=days * 2 + 40)
@@ -1395,7 +1395,7 @@ def _technical_values(bars):
 
 @mcp.tool()
 def stock_history(code: str, days: int = 60, include_today: bool = True) -> str:
-    """국내 종목 최근 1~500거래일 일봉(날짜, 시가·고가·저가·종가, 거래량)을 시간순 JSON으로 조회합니다.
+    """국내 종목 최근 1~800거래일 일봉(날짜, 시가·고가·저가·종가, 거래량)을 시간순 JSON으로 조회합니다.
     네이버 KRX 차트 기준이며 당일 봉은 잠정값입니다. include_today=False는 오늘(한국시간) 봉을 제외합니다.
     거래대금은 원천 필드 제공 시만 반환(없으면 null), 세션 범위·단위 미검증. 수정주가 여부 미확인."""
     try:
