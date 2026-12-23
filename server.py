@@ -1218,6 +1218,213 @@ def stock_compare(codes: str, sort_by: str = "") -> str:
 
     return "\n".join(lines) + "\n\n" + "\n".join(f"> {n}" for n in notes)
 
+
+# 일봉 조회 및 기술적 지표 — 원천 KRX 차트와 통합 거래대금을 혼동하지 않는다.
+_TECH_WINDOWS = (3, 5, 10, 20, 60, 120, 240)
+
+
+def _chart_number(value):
+    import math
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        result = float(str(value).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) and result >= 0 else None
+
+
+def _history_bars(code, days, include_today=True):
+    if not re.fullmatch(r"[0-9A-Z]{6}", code.upper()):
+        raise ValueError("종목코드는 영문/숫자 6자리여야 합니다.")
+    if not 1 <= days <= 500:
+        raise ValueError("days는 1~500 거래일이어야 합니다.")
+    now = datetime.now(KST)
+    end = now if include_today else now - timedelta(days=1)
+    start = end - timedelta(days=days * 2 + 40)
+    url = (f"{NAVER_CHART_API}/{code.upper()}/day?"
+           f"startDateTime={start:%Y%m%d}0000&endDateTime={end:%Y%m%d}2359")
+    data = _fetch(url)
+    if not isinstance(data, list) or not data:
+        raise ValueError("네이버 일봉 조회 실패 또는 데이터 없음")
+    rows = {}
+    rejected = 0
+    for item in data:
+        if not isinstance(item, dict):
+            rejected += 1
+            continue
+        date = str(item.get("localDate", ""))
+        try:
+            parsed_date = datetime.strptime(date, "%Y%m%d").date()
+        except ValueError:
+            rejected += 1
+            continue
+        if parsed_date > end.date():
+            continue
+        o, h, l, c, v = [_chart_number(item.get(k)) for k in
+                          ("openPrice", "highPrice", "lowPrice", "closePrice",
+                           "accumulatedTradingVolume")]
+        if (None in (o, h, l, c) or min(o, h, l, c) <= 0
+                or not l <= min(o, c) <= max(o, c) <= h):
+            rejected += 1
+            continue
+        row = {"date": parsed_date.isoformat(), "open": o, "high": h, "low": l,
+               "close": c, "volume": v,
+               # 네이버 일봉에서 미제공하는 값은 추정하지 않는다.
+               "trading_value": _chart_number(item.get("accumulatedTradingValue"))}
+        if date in rows and rows[date] != row:
+            raise ValueError("동일 거래일의 일봉 값 상충")
+        rows[date] = row
+    # 잘못된 원천 행을 조용히 버리면 이동평균 기간이 왜곡된다.
+    if rejected:
+        raise ValueError(f"일봉 데이터 검증 실패 ({rejected}개 비정상 행)")
+    bars = [rows[k] for k in sorted(rows)][-days:]
+    if not bars:
+        raise ValueError("유효 일봉 없음")
+    today = now.date().isoformat()
+    # 20:05 이후에도 원천 확정값 여부를 독립 검증하지 않았음을 명시한다.
+    status = ("당일 봉 포함 — 장중/애프터마켓 변동 가능, 확정 여부 별도 확인"
+              if bars[-1]["date"] == today else "과거 일봉 — 당일 봉 미포함")
+    return bars, {"source": url, "price_basis": "네이버 국내 KRX 차트 일봉; 마지막 체결가 기준, 정규장 전용 아님",
+                  "adjustment": "수정주가 적용 여부 미확인", "trading_value_scope": "원천 필드만 반환; 세션 범위 및 단위 미검증",
+                  "queried_at_kst": now.isoformat(timespec="seconds"), "status": status,
+                  "requested_days": days, "returned_days": len(bars)}
+
+
+def _tech_round(x):
+    return None if x is None else round(x, 4)
+
+
+def _tech_avg(xs):
+    return sum(xs) / len(xs) if xs else None
+
+
+def _tech_ema(xs, n):
+    if len(xs) < n:
+        return []
+    v = _tech_avg(xs[:n])
+    out = [v]
+    alpha = 2 / (n + 1)
+    for x in xs[n:]:
+        v += alpha * (x - v)
+        out.append(v)
+    return out
+
+
+def _tech_wilder(xs, n=14):
+    if len(xs) < n:
+        return None
+    v = _tech_avg(xs[:n])
+    for x in xs[n:]:
+        v = (v * (n - 1) + x) / n
+    return v
+
+
+def _technical_values(bars):
+    import math
+    cs = [b["close"] for b in bars]
+    price = cs[-1]
+    ma = {}
+    for n in _TECH_WINDOWS:
+        avg = _tech_avg(cs[-n:]) if len(cs) >= n else None
+        prior = _tech_avg(cs[-n-5:-5]) if len(cs) >= n + 5 else None
+        change = (avg / prior - 1) * 100 if avg is not None and prior else None
+        ma[str(n)] = {
+            "sma": _tech_round(avg),
+            "distance_pct": _tech_round((price / avg - 1) * 100) if avg else None,
+            "slope_5_sessions_pct": _tech_round(change),
+            "direction": ("상승" if change > 0 else "하락" if change < 0 else "보합") if change is not None else None,
+        }
+    windows = {}
+    for n in (5, 20, 60, 120, 240):
+        if len(bars) < n:
+            windows[str(n)] = None
+            continue
+        b = bars[-n:]
+        high = max(x["high"] for x in b)
+        low = min(x["low"] for x in b)
+        windows[str(n)] = {"high": high, "low": low, "drawdown_from_high_pct": _tech_round((price / high - 1) * 100),
+                           "range_position_pct": _tech_round((price-low)/(high-low)*100) if high > low else None}
+    # 지지/저항 후보: 현재 봉을 제외한 최근 20거래일 고저, 이평선.
+    prior = bars[-21:-1]
+    mids = {f"SMA{n}": ma[str(n)]["sma"] for n in _TECH_WINDOWS if ma[str(n)]["sma"] is not None}
+    if len(prior) == 20:
+        mids.update({"prior_20d_high": max(b["high"] for b in prior),
+                     "prior_20d_low": min(b["low"] for b in prior)})
+    support = sorted(({"label": k, "price": v} for k, v in mids.items() if v < price), key=lambda b: b["price"], reverse=True)
+    resistance = sorted(({"label": k, "price": v} for k, v in mids.items() if v > price), key=lambda b: b["price"])
+    touches = [{"label": k, "price": v} for k, v in mids.items() if v == price]
+    trend_ma = [ma[str(n)]["sma"] for n in (5, 20, 60, 120)]
+    if any(x is None for x in trend_ma):
+        alignment = "데이터 부족"
+    elif all(a > b for a, b in zip(trend_ma, trend_ma[1:])):
+        alignment = "정배열"
+    elif all(a < b for a, b in zip(trend_ma, trend_ma[1:])):
+        alignment = "역배열"
+    else:
+        alignment = "혼조"
+    diffs = [b-a for a,b in zip(cs, cs[1:])]
+    gain = _tech_wilder([max(x, 0) for x in diffs])
+    loss = _tech_wilder([max(-x, 0) for x in diffs])
+    rsi = None if gain is None or loss is None else (50 if gain == loss == 0 else 100 if loss == 0 else 100 - 100/(1+gain/loss))
+    fast, slow = _tech_ema(cs, 12), _tech_ema(cs, 26)
+    macds = [a-b for a,b in zip(fast[-len(slow):], slow)] if slow else []
+    signal = _tech_ema(macds, 9)
+    macd = {"line": _tech_round(macds[-1]) if macds else None,
+            "signal": _tech_round(signal[-1]) if signal else None,
+            "histogram": _tech_round(macds[-1]-signal[-1]) if signal else None}
+    bb = None
+    if len(cs) >= 20:
+        avg = _tech_avg(cs[-20:])
+        sd = math.sqrt(sum((x-avg)**2 for x in cs[-20:])/20)
+        bb = {"middle": _tech_round(avg), "upper": _tech_round(avg+2*sd), "lower": _tech_round(avg-2*sd)}
+    tr = [max(b["high"]-b["low"], abs(b["high"]-a["close"]), abs(b["low"]-a["close"]))
+          for a,b in zip(bars, bars[1:])]
+    vol = [b["volume"] for b in prior]
+    vol_avg = _tech_avg(vol) if len(vol) == 20 and all(v is not None for v in vol) else None
+    last = bars[-1]
+    return {"reference_price": price, "moving_averages": ma,
+            "alignment_5_20_60_120": alignment, "ranges": windows,
+            "support_candidates": support[:3], "resistance_candidates": resistance[:3], "at_reference": touches,
+            "volume": {"last": last["volume"], "previous_20d_average": _tech_round(vol_avg),
+                       "ratio": _tech_round(last["volume"]/vol_avg) if last["volume"] is not None and vol_avg else None},
+            "RSI14_Wilder": _tech_round(rsi), "MACD_12_26_9": macd, "Bollinger_20_2": bb,
+            "ATR14_Wilder": _tech_round(_tech_wilder(tr)),
+            "recent_candles": bars[-5:]}
+
+
+@mcp.tool()
+def stock_history(code: str, days: int = 60, include_today: bool = True) -> str:
+    """국내 종목 최근 1~500거래일 일봉(날짜, 시가·고가·저가·종가, 거래량)을 시간순 JSON으로 조회합니다.
+    네이버 KRX 차트 기준이며 당일 봉은 잠정값입니다. include_today=False는 오늘(한국시간) 봉을 제외합니다.
+    거래대금은 원천 필드 제공 시만 반환(없으면 null), 세션 범위·단위 미검증. 수정주가 여부 미확인."""
+    try:
+        bars, meta = _history_bars(code, days, include_today)
+        return json.dumps({"code": code.upper(), **meta, "bars": bars}, ensure_ascii=False, allow_nan=False)
+    except ValueError as e:
+        return json.dumps({"code": code, "error": str(e)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def stock_technical(code: str, include_today: bool = True) -> str:
+    """국내 종목 기술적 분석: 최근 최대 300거래일 KRX 일봉으로 3·5·10·20·60·120·240일 단순이평,
+    이격률, 5거래일 대비 기울기, 배열, 최근 고저 위치·고점 대비 조정률, 지지/저항 후보,
+    거래량/직전20일 평균, RSI14, MACD(12,26,9), 볼린저밴드(20,2), ATR14, 최근 5일 OHLCV를 계산합니다.
+    기준가와 이평선은 같은 차트 원천으로 계산합니다. 당일 봉은 잠정값, include_today=False는 오늘 제외.
+    수정주가 여부 미확인, 지지/저항은 기계적 후보일 뿐 확정 아니다. 신규 상장 등 데이터 부족 항목은 null."""
+    try:
+        bars, meta = _history_bars(code, 300, include_today)
+        result = _technical_values(bars)
+        return json.dumps({"code": code.upper(), "as_of": bars[-1]["date"], **meta, **result,
+                           "notes": ["지지·저항은 이평선 및 직전 20일 고저에 기반한 후보, 매매 신호 아님",
+                                     "당일 거래량 비율은 미완결 누계일 수 있음",
+                                     "RSI/ATR은 Wilder, MACD는 SMA 초기화 EMA, BB는 모집단 표준편차",
+                                     "분할/권리락 등 조정 여부 미확인: 장기 이평선은 HTS와 다를 수 있음"]},
+                          ensure_ascii=False, allow_nan=False)
+    except ValueError as e:
+        return json.dumps({"code": code, "error": str(e)}, ensure_ascii=False)
+
+
 # 호스팅 플랫폼의 헬스체크용 엔드포인트. MCP 자체는 /mcp 에서 동작합니다.
 @mcp.custom_route("/", methods=["GET"])
 async def health(_request: Request) -> JSONResponse:
