@@ -270,6 +270,19 @@ def setup_kis():
         """과거 분봉 1페이지. YYYY-MM-DD, HHMMSS. 5분봉/3일치 완전성은 별도 집계 및 검증 필요."""
         return kis_client.minute(stock_code,date,end_time,market)
 
+    @server.tool(annotations=annotation)
+    def kis_watchlist_groups()->dict:
+        """자신의 HTS 관심종목 그룹 목록 조회. Render에 KIS_HTS_ID 설정 필요. 변경하지 않음."""
+        return kis_client.watch_groups()
+    @server.tool(annotations=annotation)
+    def kis_watchlist_stocks(group_code:str)->dict:
+        """관심종목 그룹별 종목 조회. 그룹 목록에서 받은 3자리 group_code 사용. 변경하지 않음."""
+        return kis_client.watch_stocks(group_code)
+    @server.tool(annotations=annotation)
+    def kis_multi_stock_price(stock_codes:list[str],market:str="J")->dict:
+        """1~30개 국내주식 현재가 일괄 조회. J=KRX, NX=NXT. 관심종목 등록 또는 변경 아님."""
+        return kis_client.multi_quote(stock_codes,market)
+
     @server.custom_route("/login",methods=["GET","POST"])
     async def login(request:Request):
         return await p.login(request)
