@@ -155,9 +155,20 @@ class PersonalOAuth:
             supplied=form.get("secret","")
             entry=self.pending.get(ticket) if isinstance(ticket,str) else None
             nonce=request.cookies.get("dart_login_nonce","")
-            if not entry or not entry[2] or not equal(nonce,entry[2]) or not isinstance(supplied,str) or not equal(supplied,self.login_secret):
+            # Distinguish user-actionable failures without exposing any token or secret.
+            # Password mismatch is reported only after a valid ticket and nonce.
+            problem = None
+            if not entry or not entry[2]:
+                problem = "DART-A01: Authorization session expired or unavailable. Start a new connection in ChatGPT."
+            elif not nonce:
+                problem = "DART-A02: Login session cookie missing. Allow cookies for this site and reconnect in the same browser."
+            elif not equal(nonce,entry[2]):
+                problem = "DART-A03: Login session cookie does not match. Close old login tabs and reconnect."
+            elif not isinstance(supplied,str) or not equal(supplied,self.login_secret):
+                problem = "DART-A04: Incorrect login password. Copy DART_MCP_LOGIN_SECRET, not the client secret or API key."
+            if problem:
                 self.failures.append(time.time())
-                return HTMLResponse("Invalid or expired authorization. Reconnect.",status_code=403,headers=headers)
+                return HTMLResponse(problem,status_code=403,headers=headers)
             params=self.pending.pop(ticket)[0]
             code=secrets.token_urlsafe(32)
             self.codes[code]=AuthorizationCode(code=code,scopes=[SCOPE],expires_at=time.time()+120,
