@@ -16,8 +16,9 @@ from contextlib import asynccontextmanager, AsyncExitStack
 from urllib.parse import urlencode, urlsplit
 
 import uvicorn
+from cryptography.fernet import Fernet, InvalidToken
 from mcp.server.fastmcp import FastMCP
-from mcp.server.auth.provider import AccessToken, AuthorizationCode, AuthorizeError, TokenError
+from mcp.server.auth.provider import AccessToken, AuthorizationCode, AuthorizationParams, AuthorizeError, TokenError
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from mcp.types import ToolAnnotations
@@ -35,6 +36,7 @@ DART_PATH = "/dart/mcp"
 DART_META = "/.well-known/oauth-protected-resource" + DART_PATH
 AUTH_META = "/.well-known/oauth-authorization-server"
 TTL = 12 * 60 * 60
+LOGIN_TTL = 600
 
 def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
@@ -53,7 +55,11 @@ class PersonalOAuth:
         self.client_secret = client_secret
         self.redirect = redirect
         self.signing_key = hmac.digest(client_secret.encode(), b"dart-access-v1:" + login_secret.encode(), "sha256")
-        self.pending = {}
+        # Login state must survive free-host restarts. Encrypt/authenticate the
+        # ticket separately from access tokens and bind it to a browser cookie.
+        self.ticket_cipher = Fernet(base64.urlsafe_b64encode(hmac.digest(self.signing_key,b"dart-login-ticket-v1","sha256")))
+        self.nonce_key = hmac.digest(self.signing_key,b"dart-login-cookie-v1","sha256")
+        self.used_tickets = {}
         self.codes = {}
         self.failures = []
         self.client = OAuthClientInformationFull(
@@ -64,7 +70,7 @@ class PersonalOAuth:
 
     def prune(self):
         now = time.time()
-        self.pending = {k: v for k, v in self.pending.items() if v[1] > now}
+        self.used_tickets = {k: v for k, v in self.used_tickets.items() if v > now}
         self.codes = {k: v for k, v in self.codes.items() if v.expires_at > now}
         self.failures = [t for t in self.failures if t > now - 60]
 
@@ -76,15 +82,37 @@ class PersonalOAuth:
 
     async def authorize(self, client, params):
         self.prune()
-        if len(self.pending) >= 100 or len(self.codes) >= 100:
+        if len(self.used_tickets) >= 100 or len(self.codes) >= 100:
             raise AuthorizeError("temporarily_unavailable", "Try again later")
         if params.resource not in (None, self.audience) or params.scopes not in (None, [], [SCOPE]):
             raise AuthorizeError("invalid_request", "Unsupported resource or scope")
         if not re.fullmatch(r"[A-Za-z0-9_-]{43}", params.code_challenge):
             raise AuthorizeError("invalid_request", "PKCE S256 is required")
-        ticket = secrets.token_urlsafe(32)
-        self.pending[ticket] = (params, time.time() + 300, "")
+        if str(params.redirect_uri) != self.redirect or client.client_id != CLIENT_ID:
+            raise AuthorizeError("invalid_request", "Unsupported client or redirect")
+        ticket = self.ticket_cipher.encrypt(params.model_dump_json().encode()).decode("ascii")
+        if len(ticket)>3000:
+            raise AuthorizeError("invalid_request", "Authorization request too long")
         return self.base + "/dart/login?" + urlencode({"ticket":ticket})
+
+    def ticket_id(self, ticket):
+        return hashlib.sha256(ticket.encode()).hexdigest()
+
+    def decode_ticket(self, ticket):
+        if not isinstance(ticket,str) or not ticket or len(ticket)>3000:
+            return None
+        try:
+            if self.ticket_id(ticket) in self.used_tickets:
+                return None
+            params = AuthorizationParams.model_validate_json(self.ticket_cipher.decrypt(ticket.encode("ascii"), ttl=LOGIN_TTL))
+            if str(params.redirect_uri)!=self.redirect or params.resource not in (None,self.audience) or params.scopes not in (None,[],[SCOPE]) or not re.fullmatch(r"[A-Za-z0-9_-]{43}",params.code_challenge):
+                return None
+            return params
+        except (InvalidToken,ValueError,TypeError,UnicodeError):
+            return None
+
+    def login_nonce(self,ticket):
+        return b64(hmac.digest(self.nonce_key,ticket.encode(),"sha256"))
 
     async def load_authorization_code(self, client, authorization_code):
         self.prune()
@@ -131,17 +159,16 @@ class PersonalOAuth:
                  "Content-Security-Policy":"default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}
         if request.method == "GET":
             ticket=request.query_params.get("ticket","")
-            entry=self.pending.get(ticket)
-            if entry is None:
-                return HTMLResponse("Authorization expired. Reconnect in ChatGPT.",status_code=400,headers=headers)
-            nonce=secrets.token_urlsafe(32)
-            self.pending[ticket]=(entry[0],entry[1],nonce)
+            params=self.decode_ticket(ticket)
+            if params is None:
+                return HTMLResponse("DART-A01: Authorization session expired or unavailable. Start a new connection in ChatGPT.",status_code=400,headers=headers)
+            nonce=self.login_nonce(ticket)
             page = '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>올리브 DART 인증</title><h1>올리브 DART 읽기 전용 연결</h1><p>Render에서 설정한 DART_MCP_LOGIN_SECRET을 입력하세요. DART API 인증키는 입력하지 마세요.</p><form method="post" action="/dart/login"><input type="hidden" name="ticket" value="'+html.escape(ticket,quote=True)+'"><label>개인 연결 비밀번호 <input type="password" name="secret" required autocomplete="current-password"></label><button type="submit">연결 허용</button></form></html>'
             # Keep the real Origin on same-origin HTML form POSTs; no-referrer
             # can turn Origin into null. strict-origin also hides the ticket URL.
             # POST responses retain no-referrer for the OAuth callback redirect.
             response=HTMLResponse(page,headers={**headers,"Referrer-Policy":"strict-origin"})
-            response.set_cookie("dart_login_nonce",nonce,max_age=300,secure=True,httponly=True,samesite="lax",path="/dart/login")
+            response.set_cookie("dart_login_nonce",nonce,max_age=LOGIN_TTL,secure=True,httponly=True,samesite="lax",path="/dart/login")
             return response
         if request.headers.get("origin") != self.base:
             return HTMLResponse("Invalid origin",status_code=403,headers=headers)
@@ -153,23 +180,27 @@ class PersonalOAuth:
             form=await request.form()
             ticket=form.get("ticket","")
             supplied=form.get("secret","")
-            entry=self.pending.get(ticket) if isinstance(ticket,str) else None
+            params=self.decode_ticket(ticket)
             nonce=request.cookies.get("dart_login_nonce","")
             # Distinguish user-actionable failures without exposing any token or secret.
             # Password mismatch is reported only after a valid ticket and nonce.
             problem = None
-            if not entry or not entry[2]:
+            if params is None:
                 problem = "DART-A01: Authorization session expired or unavailable. Start a new connection in ChatGPT."
             elif not nonce:
                 problem = "DART-A02: Login session cookie missing. Allow cookies for this site and reconnect in the same browser."
-            elif not equal(nonce,entry[2]):
+            elif not equal(nonce,self.login_nonce(ticket)):
                 problem = "DART-A03: Login session cookie does not match. Close old login tabs and reconnect."
             elif not isinstance(supplied,str) or not equal(supplied,self.login_secret):
                 problem = "DART-A04: Incorrect login password. Copy DART_MCP_LOGIN_SECRET, not the client secret or API key."
             if problem:
                 self.failures.append(time.time())
                 return HTMLResponse(problem,status_code=403,headers=headers)
-            params=self.pending.pop(ticket)[0]
+            if len(self.used_tickets)>=100 or len(self.codes)>=100:
+                return HTMLResponse("Too many active authorizations. Try again later.",status_code=429,headers=headers)
+            # Reject repeat submissions within this process. OAuth codes remain
+            # single-use and fail closed if the code store is lost on restart.
+            self.used_tickets[self.ticket_id(ticket)]=time.time()+LOGIN_TTL
             code=secrets.token_urlsafe(32)
             self.codes[code]=AuthorizationCode(code=code,scopes=[SCOPE],expires_at=time.time()+120,
                 client_id=CLIENT_ID,code_challenge=params.code_challenge,redirect_uri=params.redirect_uri,
