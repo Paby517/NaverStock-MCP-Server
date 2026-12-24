@@ -21,6 +21,7 @@ with TestClient(dart_auth.build_app(nav),base_url=BASE) as c:
     assert "oauth-protected-resource/dart/mcp" in unauthorized.headers.get("www-authenticate","")
     assert c.get(dart_auth.DART_META).json()["resource"]==BASE+"/dart/mcp"
     assert c.get(dart_auth.AUTH_META).json()["authorization_response_iss_parameter_supported"]
+    assert c.get(dart_auth.DART_META).json()["authorization_servers"] == [c.get(dart_auth.AUTH_META).json()["issuer"]]
     verifier="a"*64
     challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     params={"response_type":"code","client_id":dart_auth.CLIENT_ID,"redirect_uri":dart_auth.DEFAULT_REDIRECT,"scope":dart_auth.SCOPE,"code_challenge":challenge,"code_challenge_method":"S256","state":"teststate","resource":BASE+"/dart/mcp"}
