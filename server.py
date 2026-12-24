@@ -1433,4 +1433,5 @@ async def health(_request: Request) -> JSONResponse:
 
 if __name__ == "__main__":
     # Streamable HTTP 트랜스포트로 실행. MCP 엔드포인트: http://<host>:<port>/mcp
-    mcp.run(transport="streamable-http")
+    from dart_auth import run
+    run(mcp, PORT)
