@@ -1,9 +1,11 @@
 """Read-only KIS real-environment REST client; never sends orders."""
-import os, re, time, threading
+import os, re, time, threading, logging
 from datetime import datetime, timezone, timedelta
 import httpx
 
 BASE = "https://openapi.koreainvestment.com:9443"
+# httpx INFO request URLs can contain the HTS identifier; never log them.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 KST = timezone(timedelta(hours=9))
 LOCK = threading.Lock()
 _token = ""
@@ -15,6 +17,9 @@ ENDPOINTS = {
     "investor": ("inquire-investor-daily-by-market", "FHPTJ04040000"),
     "daily": ("inquire-daily-itemchartprice", "FHKST03010100"),
     "minute": ("inquire-time-dailychartprice", "FHKST03010230"),
+    "watch_groups": ("intstock-grouplist", "HHKCM113004C7"),
+    "watch_stocks": ("intstock-stocklist-by-group", "HHKCM113004C6"),
+    "multi_quote": ("intstock-multprice", "FHKST11300006"),
 }
 
 class KISError(Exception):
@@ -68,6 +73,16 @@ def token():
         _token, _expiry = value, min(expiries)
         return _token
 
+def without_hts_id(value, hts_id):
+    if isinstance(value, dict):
+        return {k:without_hts_id(v,hts_id) for k,v in value.items()
+                if k.lower().replace("_","") not in ("userid","htsid")}
+    if isinstance(value,list):
+        return [without_hts_id(v,hts_id) for v in value]
+    if isinstance(value,str) and hts_id and value==hts_id:
+        return "[redacted]"
+    return value
+
 def lookup(endpoint, params):
     global _token, _expiry
     key, secret = credentials()
@@ -78,9 +93,9 @@ def lookup(endpoint, params):
             headers={"authorization":"Bearer "+access,"appkey":key,"appsecret":secret,"tr_id":tr,"custtype":"P"})
         if str(data.get("rt_cd")) == "0":
             # Only documented market data fields; never expose auth response/headers.
-            return {"source":"KIS Open API","tr_id":tr,"query":params,
+            return {"source":"KIS Open API","tr_id":tr,"query":{k:v for k,v in params.items() if k!="USER_ID"},
                 "retrieved_at":datetime.now(KST).isoformat(),"continuation":cont if cont in ("","F","M","D","E") else "",
-                **{k:data[k] for k in ("output","output1","output2","output3") if k in data}}
+                **{k:without_hts_id(data[k],params.get("USER_ID")) for k in ("output","output1","output2","output3") if k in data}}
         code = data.get("msg_cd","")
         if code == "EGW00123" and attempt == 0:
             with LOCK:
@@ -123,3 +138,29 @@ def minute(stock_code, date, end_time="153000", market="J"):
     datetime.strptime(end_time,"%H%M%S")
     return lookup("minute",{**stock_params(stock_code,market),"FID_INPUT_DATE_1":date_value(date),
         "FID_INPUT_HOUR_1":end_time,"FID_PW_DATA_INCU_YN":"N","FID_FAKE_TICK_INCU_YN":""})
+
+def watch_user():
+    value=os.getenv("KIS_HTS_ID","").strip()
+    if not value: raise KISError("KIS_HTS_ID not configured in Render")
+    return value
+
+def watch_groups():
+    return lookup("watch_groups",{"TYPE":"1","FID_ETC_CLS_CODE":"00","USER_ID":watch_user()})
+
+def watch_stocks(group_code):
+    if not re.fullmatch(r"[0-9]{3}",group_code):
+        raise ValueError("group_code: three digits from kis_watchlist_groups")
+    return lookup("watch_stocks",{"TYPE":"1","USER_ID":watch_user(),"INTER_GRP_CODE":group_code,
+        "FID_ETC_CLS_CODE":"4","DATA_RANK":"","INTER_GRP_NAME":"","HTS_KOR_ISNM":"","CNTG_CLS_CODE":""})
+
+def multi_quote(stock_codes, market="J"):
+    if not 1<=len(stock_codes)<=30 or len(set(stock_codes))!=len(stock_codes):
+        raise ValueError("Provide 1 to 30 distinct stock codes")
+    if market not in ("J","NX"): raise ValueError("market: J or NX")
+    params={}
+    for i,code in enumerate(stock_codes,1):
+        if not re.fullmatch(r"[0-9A-Z]{6}",code):
+            raise ValueError("Each stock code must be six uppercase alphanumeric characters")
+        params[f"FID_COND_MRKT_DIV_CODE_{i}"]=market
+        params[f"FID_INPUT_ISCD_{i}"]=code
+    return lookup("multi_quote",params)
