@@ -235,6 +235,13 @@ def setup_dart():
                    "scopes_supported":[SCOPE]},headers={"Cache-Control":"no-store"})
             app.routes.insert(0,Route(AUTH_META,metadata,methods=["GET"]))
             break
+    # Keep issuer identifiers byte-identical across both discovery documents.
+    # Pydantic's URL serialization otherwise adds a trailing slash to the root.
+    async def protected_metadata(_request):
+        return JSONResponse({"resource":p.audience,"authorization_servers":[base],
+            "scopes_supported":[SCOPE],"bearer_methods_supported":["header"]},
+            headers={"Cache-Control":"no-store"})
+    app.routes.insert(0,Route(DART_META,protected_metadata,methods=["GET"]))
     return app
 
 def build_app(naver_mcp):
