@@ -304,6 +304,9 @@ def setup_dart():
 def build_app(naver_mcp):
     naver=naver_mcp.streamable_http_app()
     dart=setup_dart()
+    from kis_auth import setup_kis
+    kis_setup=setup_kis()
+    kis=kis_setup[0] if kis_setup else None
     paths=[DART_PATH,DART_META,AUTH_META,"/authorize","/token","/dart/login"]
     # Dispatch DART requests through its own OAuth middleware, never through Naver.
     class DartDispatch:
@@ -319,10 +322,21 @@ def build_app(naver_mcp):
             await stack.enter_async_context(naver.router.lifespan_context(naver))
             if dart is not None:
                 await stack.enter_async_context(dart.router.lifespan_context(dart))
+            if kis is not None:
+                await stack.enter_async_context(kis.router.lifespan_context(kis))
             yield
 
     dispatch=DartDispatch()
-    return Starlette(routes=[*(Route(path,dispatch,methods=["GET","POST","DELETE","OPTIONS"]) for path in paths),Mount("/",app=naver)],lifespan=lifespan)
+    kis_routes=[]
+    if kis_setup:
+        kis_routes=[Route("/.well-known/oauth-authorization-server/kis",kis_setup[1],methods=["GET"]),
+            Route("/.well-known/oauth-protected-resource/kis/mcp",kis_setup[2],methods=["GET"]),Mount("/kis",app=kis)]
+    else:
+        async def disabled(_request):
+            return JSONResponse({"error":"KIS integration not enabled"},status_code=503)
+        kis_routes=[Route("/kis/mcp",disabled,methods=["GET","POST","DELETE","OPTIONS"]),
+            Route("/.well-known/oauth-protected-resource/kis/mcp",disabled,methods=["GET"])]
+    return Starlette(routes=[*kis_routes,*(Route(path,dispatch,methods=["GET","POST","DELETE","OPTIONS"]) for path in paths),Mount("/",app=naver)],lifespan=lifespan)
 
 def run(naver_mcp,port):
     # OAuth codes are query parameters; avoid access logs containing credentials.
