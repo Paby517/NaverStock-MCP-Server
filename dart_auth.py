@@ -137,7 +137,10 @@ class PersonalOAuth:
             nonce=secrets.token_urlsafe(32)
             self.pending[ticket]=(entry[0],entry[1],nonce)
             page = '<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>올리브 DART 인증</title><h1>올리브 DART 읽기 전용 연결</h1><p>Render에서 설정한 DART_MCP_LOGIN_SECRET을 입력하세요. DART API 인증키는 입력하지 마세요.</p><form method="post" action="/dart/login"><input type="hidden" name="ticket" value="'+html.escape(ticket,quote=True)+'"><label>개인 연결 비밀번호 <input type="password" name="secret" required autocomplete="current-password"></label><button type="submit">연결 허용</button></form></html>'
-            response=HTMLResponse(page,headers=headers)
+            # Keep the real Origin on same-origin HTML form POSTs; no-referrer
+            # can turn Origin into null. strict-origin also hides the ticket URL.
+            # POST responses retain no-referrer for the OAuth callback redirect.
+            response=HTMLResponse(page,headers={**headers,"Referrer-Policy":"strict-origin"})
             response.set_cookie("dart_login_nonce",nonce,max_age=300,secure=True,httponly=True,samesite="lax",path="/dart/login")
             return response
         if request.headers.get("origin") != self.base:
