@@ -1,2 +1,2 @@
-# mcp 2.x는 FastMCP를 MCPServer로 개명해 이 코드와 호환되지 않는다(상한 없으면 재빌드 시 배포 실패).
-mcp>=1.27.1,<2
+# Verified locally with the existing Naver MCP and the DART OAuth gate.
+mcp==1.29.0
