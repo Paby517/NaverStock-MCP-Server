@@ -83,6 +83,26 @@ def without_hts_id(value, hts_id):
         return "[redacted]"
     return value
 
+def diagnostic(message, params):
+    # Never return arbitrary upstream messages: they can echo personal IDs or credentials.
+    if not isinstance(message,str): return ""
+    upper=message.upper()
+    if "TIME LIMIT" in upper or "시간" in message and any(x in message for x in ("제한","조회가능","서비스 가능","가능시간","이용가능")):
+        return " (TIME_LIMIT: service time restriction)"
+    if "INPUT FIELD NOT FOUND" in upper or "MISSING REQUIRED" in upper:
+        field=re.search(r"\[([A-Z0-9_]{1,48})\]",upper)
+        allowed=set(params)|{"USER_ID","TYPE","FID_ETC_CLS_CODE","INTER_GRP_CODE","DATA_RANK","INTER_GRP_NAME","HTS_KOR_ISNM","CNTG_CLS_CODE"}
+        return " (MISSING_FIELD"+(": "+field.group(1) if field and field.group(1) in allowed else "")+")"
+    if ("USER" in upper or "HTS" in upper or "사용자" in message or "아이디" in message) and (any(x in upper for x in ("INVALID","MISMATCH","NOT FOUND","UNREGISTERED")) or any(x in message for x in ("불일치","없습니다","오류","확인","등록","잘못"))):
+        return " (USER_ID_REJECTED: verify HTS ID and API registration)"
+    if "권한" in message or "PERMISSION" in upper or "NOT AUTHORIZED" in upper:
+        return " (PERMISSION_REJECTED)"
+    if "INVALID INPUT" in upper or "입력값" in message or "입력오류" in message:
+        return " (INVALID_INPUT)"
+    if "NO DATA" in upper or "조회된 데이터가 없" in message:
+        return " (NO_DATA)"
+    return " (unclassified upstream message)"
+
 def lookup(endpoint, params):
     global _token, _expiry
     key, secret = credentials()
@@ -101,7 +121,7 @@ def lookup(endpoint, params):
             with LOCK:
                 if _token == access: _token, _expiry = "", 0
             continue
-        raise KISError("KIS API error: "+(code if isinstance(code,str) and re.fullmatch(r"[A-Z0-9]{1,16}",code) else "UNKNOWN"))
+        raise KISError("KIS API error: "+(code if isinstance(code,str) and re.fullmatch(r"[A-Z0-9]{1,16}",code) else "UNKNOWN")+diagnostic(data.get("msg1"),params))
     raise KISError("KIS lookup failed")
 
 def stock_params(stock_code, market):
