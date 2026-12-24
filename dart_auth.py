@@ -180,6 +180,8 @@ class PersonalOAuth:
             form=await request.form()
             ticket=form.get("ticket","")
             supplied=form.get("secret","")
+            if isinstance(ticket,str) and len(ticket)<=3000 and self.ticket_id(ticket) in self.used_tickets:
+                return HTMLResponse("DART-A05: This login has already been approved. Return to the ChatGPT tab or start a new connection.",status_code=409,headers=headers)
             params=self.decode_ticket(ticket)
             nonce=request.cookies.get("dart_login_nonce","")
             # Distinguish user-actionable failures without exposing any token or secret.
@@ -207,7 +209,17 @@ class PersonalOAuth:
                 redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,resource=self.audience,subject="owner")
             query={"code":code,"iss":self.base}
             if params.state is not None: query["state"]=params.state
-            response=RedirectResponse(self.redirect+"?"+urlencode(query),status_code=303,headers=headers)
+            # Show approval before navigating, for mobile browsers that silently
+            # fail to follow a cross-origin POST redirect. The exact registered
+            # callback remains unchanged; never expose the value as page text.
+            callback=self.redirect+"?"+urlencode(query)
+            page=('<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+                  '<title>DART 인증 승인 완료</title><h1>DART 인증 승인 완료</h1>'
+                  '<p>개인 연결 비밀번호가 확인되었습니다.</p>'
+                  '<p>아래 링크를 2분 안에 한 번 눌러 ChatGPT 연결을 마무리하세요.</p>'
+                  '<p><a rel="noreferrer" href="'+html.escape(callback,quote=True)+'">ChatGPT로 돌아가기</a></p>'
+                  '<p>인증 코드를 재발급하려면 ChatGPT에서 새로 연결하세요.</p></html>')
+            response=HTMLResponse(page,headers=headers)
             response.delete_cookie("dart_login_nonce",path="/dart/login",secure=True,httponly=True,samesite="lax")
             return response
         except (ValueError,TypeError):
