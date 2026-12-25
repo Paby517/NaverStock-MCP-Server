@@ -5,6 +5,8 @@ import os
 import re
 import threading
 import time
+from datetime import datetime
+from math import ceil
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect, Request
@@ -14,6 +16,8 @@ from starlette.routing import Route
 import kis_client
 
 PATH = "/watch/v1/quotes"
+CALENDAR_PATH = "/watch/v1/calendar"
+CALENDAR_RETRY = 300
 TOKEN_ENV = "KIS_WATCH_API_TOKEN"
 MAX_BODY = 8192
 MIN_INTERVAL = 2.0
@@ -27,6 +31,11 @@ OTHER_SECRETS = (
 _lock = threading.Lock()
 _in_flight = False
 _next_allowed = 0.0
+_calendar_lock = threading.Lock()
+_calendar_cache = None
+_calendar_in_flight = False
+_calendar_failed_date = None
+_calendar_retry_at = 0.0
 
 
 def response(body, status=200, headers=None):
@@ -123,7 +132,7 @@ def lookup(market, codes):
             _in_flight = False
 
 
-async def quotes(request: Request):
+def auth_error(request: Request):
     token = configured_token()
     if token is None:
         return error("watch_api_disabled", 503)
@@ -132,6 +141,13 @@ async def quotes(request: Request):
             or not TOKEN_RE.fullmatch(auth[0][7:])
             or not hmac.compare_digest(auth[0][7:], token)):
         return error("unauthorized", 401, {"WWW-Authenticate": "Bearer"})
+    return None
+
+
+async def quotes(request: Request):
+    denied = auth_error(request)
+    if denied is not None:
+        return denied
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         return error("unsupported_media_type", 415)
     if request.headers.get("content-encoding", "identity").lower() != "identity":
@@ -148,5 +164,75 @@ async def quotes(request: Request):
     return await run_in_threadpool(lookup, market, codes)
 
 
+def calendar_date():
+    return datetime.now(kis_client.KST).date().isoformat()
+
+
+def normalize_calendar(raw, date):
+    """Require exactly one matching date and an explicit open/closed flag."""
+    rows = raw.get("output") if isinstance(raw, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError
+    matches = [row for row in rows if isinstance(row, dict)
+               and row.get("bass_dt") == date.replace("-", "")]
+    if len(matches) != 1 or matches[0].get("opnd_yn") not in ("Y", "N"):
+        raise ValueError
+    return {
+        "status": "ok", "source": "KIS Open API", "date": date,
+        "is_open": matches[0]["opnd_yn"] == "Y",
+        "checked_at": datetime.now(kis_client.KST).isoformat(),
+        # Open-day flags do not identify live sessions, special opening hours,
+        # or the NXT eligibility of any individual security.
+        "session_hours_verified": False,
+    }
+
+
+def calendar_lookup():
+    global _calendar_cache, _calendar_in_flight
+    global _calendar_failed_date, _calendar_retry_at
+    date = calendar_date()
+    with _calendar_lock:
+        if _calendar_cache is not None and _calendar_cache["date"] == date:
+            return response({**_calendar_cache, "cached": True})
+        if _calendar_in_flight:
+            return error("calendar_busy", 429, {"Retry-After": "60"})
+        now = time.monotonic()
+        if _calendar_failed_date == date and now < _calendar_retry_at:
+            remaining = max(1, ceil(_calendar_retry_at - now))
+            return error("calendar_cooldown", 429, {"Retry-After": str(remaining)})
+        _calendar_in_flight = True
+    try:
+        data = normalize_calendar(kis_client.holiday(date), date)
+        if calendar_date() != date:
+            # Never authorize the new trading date using yesterday's response.
+            return error("calendar_date_changed", 503, {"Retry-After": "60"})
+        with _calendar_lock:
+            _calendar_cache = data
+            _calendar_failed_date = None
+            _calendar_retry_at = 0
+        return response({**data, "cached": False})
+    except (kis_client.KISError, ValueError):
+        with _calendar_lock:
+            _calendar_failed_date = date
+            _calendar_retry_at = time.monotonic() + CALENDAR_RETRY
+        return error("calendar_unavailable", 502, {"Retry-After": str(CALENDAR_RETRY)})
+    finally:
+        with _calendar_lock:
+            _calendar_in_flight = False
+
+
+async def calendar(request: Request):
+    denied = auth_error(request)
+    if denied is not None:
+        return denied
+    # Only the server's current KST date is supported, not arbitrary dates.
+    if request.method != "GET":
+        return error("method_not_allowed", 405, {"Allow": "GET"})
+    if request.query_params:
+        return error("invalid_request", 400)
+    return await run_in_threadpool(calendar_lookup)
+
+
 def watch_routes():
-    return [Route(PATH, quotes, methods=["POST"])]
+    return [Route(PATH, quotes, methods=["POST"]),
+            Route(CALENDAR_PATH, calendar, methods=["GET"])]

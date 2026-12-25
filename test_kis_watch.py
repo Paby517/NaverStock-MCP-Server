@@ -136,6 +136,153 @@ class WatchTests(unittest.TestCase):
         self.call.assert_not_called()
 
 
+class CalendarTests(unittest.TestCase):
+    DATE = "2026-12-28"
+    PATH = kis_watch.CALENDAR_PATH
+
+    def setUp(self):
+        self.env = patch.dict(os.environ, {kis_watch.TOKEN_ENV: TOKEN}, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.date = patch("kis_watch.calendar_date", return_value=self.DATE)
+        self.today = self.date.start()
+        self.addCleanup(self.date.stop)
+        self.rows = {"output": [
+            {"bass_dt": "20261227", "opnd_yn": "N"},
+            {"bass_dt": "20261228", "opnd_yn": "Y", "private": "not returned"},
+        ]}
+        self.patcher = patch("kis_client.holiday", return_value=self.rows)
+        self.call = self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+        kis_watch._calendar_cache = None
+        kis_watch._calendar_in_flight = False
+        kis_watch._calendar_failed_date = None
+        kis_watch._calendar_retry_at = 0
+        self.client = TestClient(Starlette(routes=kis_watch.watch_routes()))
+        self.addCleanup(self.client.close)
+
+    def get(self, headers=HEADERS, suffix=""):
+        return self.client.get(self.PATH + suffix, headers=headers)
+
+    def test_open_and_cache(self):
+        first = self.get()
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.headers["cache-control"], "no-store")
+        result = first.json()
+        self.assertEqual(result["date"], self.DATE)
+        self.assertIs(result["is_open"], True)
+        self.assertIs(result["session_hours_verified"], False)
+        self.assertIs(result["cached"], False)
+        self.assertNotIn("private", first.text)
+        second = self.get()
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json(), {**result, "cached": True})
+        self.call.assert_called_once_with(self.DATE)
+
+    def test_closed_and_cache(self):
+        self.today.return_value = "2026-12-31"
+        self.call.return_value = {"output": [{"bass_dt": "20261231", "opnd_yn": "N"}]}
+        self.assertIs(self.get().json()["is_open"], False)
+        self.assertIs(self.get().json()["cached"], True)
+        self.call.assert_called_once_with("2026-12-31")
+
+    def test_new_day_rechecks(self):
+        self.assertIs(self.get().json()["is_open"], True)
+        self.today.return_value = "2026-12-31"
+        self.call.return_value = {"output": [{"bass_dt": "20261231", "opnd_yn": "N"}]}
+        r = self.get()
+        self.assertIs(r.json()["is_open"], False)
+        self.assertIs(r.json()["cached"], False)
+        self.assertEqual(self.call.call_count, 2)
+
+    def test_missing_wrong_duplicate_auth(self):
+        self.assertEqual(self.get(headers={}).status_code, 401)
+        self.assertEqual(self.get(headers={"Authorization": "Bearer " + "X" * 40}).status_code, 401)
+        r = self.client.get(self.PATH, headers=[("Authorization", "Bearer " + TOKEN),
+                                               ("Authorization", "Bearer " + TOKEN)])
+        self.assertEqual(r.status_code, 401)
+        self.call.assert_not_called()
+
+    def test_disabled_or_reused_token(self):
+        for env in ({kis_watch.TOKEN_ENV: ""}, {kis_watch.TOKEN_ENV: TOKEN, "KIS_APP_KEY": TOKEN}):
+            with patch.dict(os.environ, env):
+                self.assertEqual(self.get().status_code, 503)
+        self.call.assert_not_called()
+
+    def test_only_today_and_get(self):
+        self.assertEqual(self.get(suffix="?date=2026-12-31").status_code, 400)
+        self.assertEqual(self.get(headers={}, suffix="?token="+TOKEN).status_code, 401)
+        self.assertEqual(self.client.post(self.PATH, headers=HEADERS).status_code, 405)
+        self.assertEqual(self.client.head(self.PATH, headers=HEADERS).status_code, 405)
+        self.call.assert_not_called()
+
+    def test_malformed_or_ambiguous_response_is_not_open(self):
+        bad = [None, {}, {"output": {}}, {"output": []},
+               {"output": [{"bass_dt": "20261227", "opnd_yn": "Y"}]},
+               {"output": [{"bass_dt": "20261228", "opnd_yn": "?"}]},
+               {"output": [{"bass_dt": "20261228", "opnd_yn": True}]},
+               {"output": [{"bass_dt": "20261228", "opnd_yn": "Y"}]*2}]
+        for raw in bad:
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    kis_watch.normalize_calendar(raw, self.DATE)
+        self.call.return_value = bad[-1]
+        r = self.get()
+        self.assertEqual(r.status_code, 502)
+        self.assertNotIn("is_open", r.json())
+        self.assertIsNone(kis_watch._calendar_cache)
+
+    def test_failure_cooldown_and_recovery(self):
+        self.call.side_effect = kis_client.KISError("private secret")
+        start = self.get()
+        self.assertEqual(start.status_code, 502)
+        self.assertEqual(start.headers["retry-after"], "300")
+        self.assertNotIn("private", start.text)
+        self.assertNotIn("is_open", start.json())
+        retry = self.get()
+        self.assertEqual(retry.status_code, 429)
+        self.assertGreater(int(retry.headers["retry-after"]), 0)
+        self.call.assert_called_once()
+        kis_watch._calendar_retry_at = 0
+        self.call.side_effect = None
+        self.assertIs(self.get().json()["is_open"], True)
+        self.assertEqual(self.call.call_count, 2)
+
+    def test_yesterday_cache_not_used_on_failure(self):
+        self.assertEqual(self.get().status_code, 200)
+        self.today.return_value = "2026-12-29"
+        self.call.side_effect = kis_client.KISError("unavailable")
+        r = self.get()
+        self.assertEqual(r.status_code, 502)
+        self.assertNotIn("is_open", r.json())
+
+    def test_inflight_no_duplicate(self):
+        kis_watch._calendar_in_flight = True
+        try:
+            self.assertEqual(self.get().status_code, 429)
+            self.call.assert_not_called()
+        finally:
+            kis_watch._calendar_in_flight = False
+
+    def test_date_rollover_during_lookup(self):
+        self.today.side_effect = ["2026-12-28", "2026-12-29"]
+        self.assertEqual(self.get().status_code, 503)
+        self.assertIsNone(kis_watch._calendar_cache)
+
+    def test_kis_request_mapping(self):
+        self.patcher.stop()
+        # Use fake credentials only; intercept all upstream calls.
+        with patch("kis_client.credentials", return_value=("fake-key", "fake-secret")), patch(
+            "kis_client.token", return_value="fake-access"
+        ), patch("kis_client.safe_request", return_value=({"rt_cd": "0", **self.rows}, "")) as call:
+            result = kis_client.holiday(self.DATE)
+        self.assertEqual(result["output"], self.rows["output"])
+        args, kwargs = call.call_args
+        self.assertEqual(args, ("GET", "/uapi/domestic-stock/v1/quotations/chk-holiday"))
+        self.assertEqual(kwargs["params"], {"BASS_DT": "20261228", "CTX_AREA_FK": "", "CTX_AREA_NK": ""})
+        self.assertEqual(kwargs["headers"]["tr_id"], "CTCA0903R")
+
+
 class IntegrationTests(unittest.TestCase):
     def test_app_health_and_existing_routes(self):
         import server
@@ -150,6 +297,7 @@ class IntegrationTests(unittest.TestCase):
             with TestClient(app, base_url="https://example.test") as client:
                 self.assertEqual(client.get("/").json()["status"], "ok")
                 self.assertEqual(client.post(ROUTE, json=BODY).status_code, 503)
+                self.assertEqual(client.get(kis_watch.CALENDAR_PATH).status_code, 503)
                 self.assertEqual(client.get("/.well-known/oauth-protected-resource/kis/mcp").status_code, 200)
                 self.assertEqual(client.get("/.well-known/oauth-protected-resource/dart/mcp").status_code, 200)
                 self.assertEqual(client.post("/kis/mcp", json={}).status_code, 401)
@@ -166,6 +314,13 @@ class IntegrationTests(unittest.TestCase):
                 ):
                     kis_watch._next_allowed = 0
                     self.assertEqual(client.post(ROUTE, json=BODY, headers=HEADERS).status_code, 200)
+                    with patch("kis_watch.calendar_date", return_value="2026-12-31"), patch(
+                        "kis_client.holiday", return_value={"output":[{"bass_dt":"20261231","opnd_yn":"N"}]}
+                    ):
+                        kis_watch._calendar_cache = None
+                        kis_watch._calendar_failed_date = None
+                        self.assertEqual(client.get(kis_watch.CALENDAR_PATH).status_code, 401)
+                        self.assertIs(client.get(kis_watch.CALENDAR_PATH, headers=HEADERS).json()["is_open"], False)
 
 
 if __name__ == "__main__":

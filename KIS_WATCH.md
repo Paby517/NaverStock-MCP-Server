@@ -78,3 +78,32 @@ JSON:
 기존 Naver MCP 초기화 및 DART/KIS OAuth 경로의 보호 상태도 검사한다.
 실제 Render 배포 후에는 정상 키/틀린 키/키 누락/복수 종목 조회를 확인하고,
 장중 실시간성 및 모바일 화면 꺼짐·네트워크 오류 등을 별도 검증한다.
+
+## 국내 증시 개장일 확인
+
+`GET /watch/v1/calendar` — 동일한 Authorization: Bearer 헤더 사용.
+본문, 날짜 파라미터, 추가 인증키 없이 서버의 **현재 한국시간 날짜**만 조회한다.
+기존 시세 경로의 입력·응답은 변경되지 않으며, 시세 경로 자체에 개장일
+강제를 추가하지 않는다. Automate에서 개장일 확인을 먼저 수행해야 한다.
+
+HTTP 200 예시(가상 응답):
+
+```json
+{"status":"ok","source":"KIS Open API","date":"2026-12-31","is_open":false,"checked_at":"2026-12-31T08:00:00+09:00","session_hours_verified":false,"cached":false}
+```
+
+- KIS 국내휴장일조회 CTCA0903R, GET /uapi/domestic-stock/v1/quotations/chk-holiday.
+  요청 BASS_DT(YYYYMMDD), CTX_AREA_FK="", CTX_AREA_NK="".
+- 응답 output 배열에서 bass_dt의 정확한 당일 일치 행 1개만 받아들인다.
+  opnd_yn="Y"는 true, "N"은 false. 누락·충돌·불명확한 응답은 502.
+- 성공 결과는 KST 날짜별로 프로세스 메모리에 저장하고 동시 호출은 한 개만 허용한다.
+  실패 후 300초 동안 추가 KIS 호출을 금지하고 429/Retry-After를 반환한다.
+  Render 재시작 시 서버 캐시는 사라지므로 Automate에서도 당일 성공 결과를
+  재사용한다. 서버 재시작에 걸친 1일 1회 호출을 절대 보장하지는 않는다.
+- 클라이언트는 HTTP 200, status=ok, date가 현재 KST 날짜와 일치하고
+  is_open이 명시적인 true일 때만 시세 조회를 진행한다. false이면 다음
+  평일 오전까지 대기한다. 오류/불확실할 때는 조회하지 않고 재시도한다.
+- 개장일 여부는 특별 개장·종료시간, NXT 종목별 거래 가능 여부, 현재 세션
+  및 가격의 최신성을 보장하지 않는다. 해당 기능은 별도 검증/처리가 필요하다.
+- 배포 후 실제 개장·휴장 응답과 날짜 및 캐시를 확인한다. 오프라인 모의
+  테스트는 실제 KIS 인증이나 운영 환경을 검증하지 않는다.
