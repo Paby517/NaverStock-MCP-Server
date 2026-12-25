@@ -20,6 +20,7 @@ ENDPOINTS = {
     "watch_groups": ("intstock-grouplist", "HHKCM113004C7"),
     "watch_stocks": ("intstock-stocklist-by-group", "HHKCM113004C6"),
     "multi_quote": ("intstock-multprice", "FHKST11300006"),
+    "holiday": ("chk-holiday", "CTCA0903R"),
 }
 
 class KISError(Exception):
@@ -184,3 +185,9 @@ def multi_quote(stock_codes, market="J"):
         params[f"FID_COND_MRKT_DIV_CODE_{i}"]=market
         params[f"FID_INPUT_ISCD_{i}"]=code
     return lookup("multi_quote",params)
+
+
+def holiday(date):
+    """Domestic open-day calendar. Caller must cache and limit requests."""
+    return lookup("holiday", {"BASS_DT": date_value(date),
+                              "CTX_AREA_FK": "", "CTX_AREA_NK": ""})
