@@ -336,7 +336,8 @@ def build_app(naver_mcp):
             return JSONResponse({"error":"KIS integration not enabled"},status_code=503)
         kis_routes=[Route("/kis/mcp",disabled,methods=["GET","POST","DELETE","OPTIONS"]),
             Route("/.well-known/oauth-protected-resource/kis/mcp",disabled,methods=["GET"])]
-    return Starlette(routes=[*kis_routes,*(Route(path,dispatch,methods=["GET","POST","DELETE","OPTIONS"]) for path in paths),Mount("/",app=naver)],lifespan=lifespan)
+    from kis_watch import watch_routes
+    return Starlette(routes=[*watch_routes(),*kis_routes,*(Route(path,dispatch,methods=["GET","POST","DELETE","OPTIONS"]) for path in paths),Mount("/",app=naver)],lifespan=lifespan)
 
 def run(naver_mcp,port):
     # OAuth codes are query parameters; avoid access logs containing credentials.
