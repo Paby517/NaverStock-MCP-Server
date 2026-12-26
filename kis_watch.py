@@ -271,6 +271,7 @@ async def sync(request: Request):
 
 
 def watch_routes():
+    from mts_jobs import routes as mts_routes
     return [Route(PATH, quotes, methods=["POST"]),
             Route(CALENDAR_PATH, calendar, methods=["GET"]),
-            Route(SYNC_PATH, sync, methods=["POST"])]
+            Route(SYNC_PATH, sync, methods=["POST"])] + mts_routes()
