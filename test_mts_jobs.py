@@ -12,8 +12,13 @@ class Tests(unittest.TestCase):
     def test_valid_and_expired(self):
         self.assertEqual(j.normalize(payload(row()),NOW),[row()])
         self.assertEqual(j.normalize(payload(row(expires_at="2026-12-25T00:00:00+00:00")),NOW),[])
-        memo=row(type="memo_append");del memo["group"];memo["memo"]="테스트"
+        memo=row(type="memo_replace");del memo["group"];memo["memo"]="테스트"
         self.assertEqual(j.normalize(payload(memo),NOW),[memo])
+    def test_replace_requires_nonempty_new_text(self):
+        memo=row(type="memo_replace");del memo["group"];memo["memo"]="새 메모\n두 번째 줄"
+        self.assertEqual(j.normalize(payload(memo),NOW),[memo])
+        for change in [dict(memo=""),dict(memo="   "),dict(type="memo_append")]:
+            with self.assertRaises(ValueError):j.normalize(payload(memo|change),NOW)
     def test_reject(self):
         for p in [payload(row(type="order")),payload(row(code="bad")),payload(row(),row()),payload(row(group="")),payload(row(expires_at="2026-12-27")),payload(row(extra="x"))]:
             with self.assertRaises(ValueError):j.normalize(p,NOW)
