@@ -14,9 +14,11 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 import kis_client
+import kis_watch_rules
 
 PATH = "/watch/v1/quotes"
 CALENDAR_PATH = "/watch/v1/calendar"
+SYNC_PATH = "/watch/v1/sync"
 CALENDAR_RETRY = 300
 TOKEN_ENV = "KIS_WATCH_API_TOKEN"
 MAX_BODY = 8192
@@ -26,7 +28,7 @@ CODE_RE = re.compile(r"[0-9A-Z]{6}")
 OTHER_SECRETS = (
     "KIS_APP_KEY", "KIS_APP_SECRET", "KIS_MCP_LOGIN_SECRET",
     "KIS_MCP_CLIENT_SECRET", "DART_MCP_LOGIN_SECRET", "DART_MCP_CLIENT_SECRET",
-    "DART_API_KEY", "KIS_HTS_ID",
+    "DART_API_KEY", "KIS_HTS_ID", "KIS_WATCH_RULES_GITHUB_TOKEN",
 )
 _lock = threading.Lock()
 _in_flight = False
@@ -233,6 +235,42 @@ async def calendar(request: Request):
     return await run_in_threadpool(calendar_lookup)
 
 
+def sync_lookup(market):
+    try:
+        rules = kis_watch_rules.fetch_rules()
+    except kis_watch_rules.RuleSourceError:
+        return error("rules_source_unavailable", 503, {"Retry-After":"60"})
+    if not rules:
+        return response({"status":"ok","market":market,"watch_rules":{},"quotes":[]})
+    result = lookup(market,list(rules))
+    if result.status_code != 200:
+        return result
+    payload = json.loads(result.body)
+    payload["watch_rules"] = rules
+    return response(payload)
+
+
+async def sync(request: Request):
+    denied=auth_error(request)
+    if denied is not None:return denied
+    if request.headers.get("content-type","").split(";",1)[0].strip().lower()!="application/json":
+        return error("unsupported_media_type",415)
+    if request.headers.get("content-encoding","identity").lower()!="identity":
+        return error("unsupported_content_encoding",415)
+    body=bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(body)+len(chunk)>MAX_BODY:return error("request_too_large",413)
+            body.extend(chunk)
+        payload=json.loads(body)
+        if not isinstance(payload,dict) or set(payload)!={"market"} or payload["market"] not in ("J","NX"):
+            raise ValueError
+    except (ValueError,UnicodeError,RecursionError,ClientDisconnect):
+        return error("invalid_request",400)
+    return await run_in_threadpool(sync_lookup,payload["market"])
+
+
 def watch_routes():
     return [Route(PATH, quotes, methods=["POST"]),
-            Route(CALENDAR_PATH, calendar, methods=["GET"])]
+            Route(CALENDAR_PATH, calendar, methods=["GET"]),
+            Route(SYNC_PATH, sync, methods=["POST"])]
