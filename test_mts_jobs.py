@@ -24,4 +24,13 @@ class Tests(unittest.TestCase):
             r=client.get(j.PATH,headers={"Authorization":"Bearer "+"x"*32});self.assertEqual(r.json(),{"status":"ok","jobs":[]})
         with patch.dict(os.environ,{"KIS_WATCH_API_TOKEN":"x"*32}),patch.object(j,"fetch_jobs",side_effect=ValueError("private")):
             r=client.get(j.PATH,headers={"Authorization":"Bearer "+"x"*32});self.assertEqual(r.status_code,503);self.assertNotIn("private",r.text)
+    def test_receipts(self):
+        client=TestClient(Starlette(routes=j.routes()))
+        with patch.dict(os.environ,{"KIS_WATCH_API_TOKEN":"x"*32,"KIS_MTS_RECEIPTS_GITHUB_TOKEN":""}):
+            hdr={"Authorization":"Bearer "+"x"*32}
+            self.assertEqual(client.post(j.RECEIPT_PATH,json={"id":"T1","result":"confirmed"}).status_code,401)
+            self.assertEqual(client.post(j.RECEIPT_PATH,headers=hdr,json={"id":"T1","result":"confirmed"}).status_code,503)
+            self.assertEqual(client.post(j.RECEIPT_PATH,headers=hdr,json={"id":"T1","result":"order"}).status_code,400)
+    def test_xpath_label(self):
+        with self.assertRaises(ValueError):j.normalize(payload(row(name="x' or '")),NOW)
 if __name__=="__main__":unittest.main()
